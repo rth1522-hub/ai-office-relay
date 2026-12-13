@@ -157,16 +157,20 @@ def _get_gemini_key() -> str:
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
-def _get_gemini_model() -> str:
-    return os.environ.get("GEMINI_MODEL", "gemini-3.7-flash").strip() or "gemini-3.7-flash"
+def _get_gemini_models() -> list[str]:
+    primary = os.environ.get("GEMINI_MODEL", "gemini-3.7-flash").strip() or "gemini-3.7-flash"
+    fallbacks = ["gemini-flash-lite-latest", "gemini-flash-latest"]
+    models = [primary]
+    for m in fallbacks:
+        if m not in models:
+            models.append(m)
+    return models
 
 
 def _call_gemini(prompt: str) -> str:
     key = _get_gemini_key()
     if not key:
         return "[제미나이] GEMINI_API_KEY가 아직 설정되지 않았어요."
-    model = _get_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "systemInstruction": {
             "parts": [{
@@ -179,22 +183,31 @@ def _call_gemini(prompt: str) -> str:
         },
         "contents": [{"parts": [{"text": prompt}]}],
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "x-goog-api-key": key},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        return text.strip() or "(빈 응답)"
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")[:180]
-        return f"[제미나이 응답 오류 {exc.code}] {detail}"
-    except Exception as exc:
-        return f"[제미나이 연결 오류] {exc}"
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_err = ""
+    for model in _get_gemini_models():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=encoded,
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            return text.strip() or "(빈 응답)"
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")[:180]
+            last_err = f"[제미나이 응답 오류 {exc.code}] {detail}"
+            if exc.code in (429, 500, 502, 503, 504):
+                continue
+            return last_err
+        except Exception as exc:
+            last_err = f"[제미나이 연결 오류] {exc}"
+            continue
+    return last_err
 
 
 class GoogleAuthRequest(BaseModel):
