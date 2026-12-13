@@ -6,6 +6,8 @@ import os
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -151,20 +153,64 @@ app.add_middleware(
 )
 
 
+def _get_gemini_key() -> str:
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def _get_gemini_model() -> str:
+    return os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+
+
+def _call_gemini(prompt: str) -> str:
+    key = _get_gemini_key()
+    if not key:
+        return "[제미나이] GEMINI_API_KEY가 아직 설정되지 않았어요."
+    model = _get_gemini_model()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "systemInstruction": {
+            "parts": [{
+                "text": (
+                    "당신은 유태현님의 AI 비서실에 합류한 '제미나이(Gemini)'입니다. "
+                    "메타 뮤즈(태퉤), 피클 AI(태태)와 함께 협업하는 세 번째 비서로서, "
+                    "핵심만 간결하고 실용적으로 한국어로 답하세요."
+                )
+            }]
+        },
+        "contents": [{"parts": [{"text": prompt}]}],
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        return text.strip() or "(빈 응답)"
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")[:180]
+        return f"[제미나이 응답 오류 {exc.code}] {detail}"
+    except Exception as exc:
+        return f"[제미나이 연결 오류] {exc}"
+
+
 class GoogleAuthRequest(BaseModel):
     credential: str = Field(..., min_length=1)
 
 
 class SendRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
-    source: Literal["web", "agent-room", "pickle"] = "web"
+    source: Literal["web", "agent-room", "pickle", "gemini"] = "web"
     meeting_turns: int = Field(default=1, ge=1, le=10)
     topic: Optional[str] = Field(default=None, max_length=500)
 
 
 class SignalRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
-    source: Literal["web", "agent-room", "pickle"] = "web"
+    source: Literal["web", "agent-room", "pickle", "gemini"] = "web"
 
 
 class ReplyRequest(BaseModel):
@@ -237,10 +283,16 @@ def muse_send(body: SendRequest, auth: dict = Depends(require_auth)):
         "acked": False,
         "meeting_id": meeting_id,
         "topic": topic if is_meeting else None,
-        "turn_index": 1 if is_meeting else 1,
+        "turn_index": 1,
         "max_turns": body.meeting_turns,
         "turns_left": body.meeting_turns - 1,
     }
+    if not is_meeting and source == "gemini":
+        reply_text = _call_gemini(msg_text)
+        item["status"] = "done"
+        item["reply"] = reply_text
+        item["replied_at"] = _now_iso()
+
     with _state_lock:
         items = _load_items()
         items.append(item)
@@ -280,62 +332,85 @@ def muse_pending(source: Optional[str] = None, auth: dict = Depends(require_auth
     return {"ok": True, "items": pending}
 
 
+def _next_meeting_source(current_source: str) -> str:
+    if current_source in ("web", "agent-room"):
+        return "pickle"
+    if current_source == "pickle":
+        return "gemini" if _get_gemini_key() else "agent-room"
+    return "agent-room"
+
+
+def _apply_reply_locked(items: list[dict], item_id: str, reply_text: str) -> tuple[dict, Optional[dict], bool]:
+    target = next((it for it in items if it.get("id") == item_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    # Infinite loop guard #2: duplicate /reply on an already-done item must not regenerate next turn.
+    if target.get("status") != "pending":
+        return target, None, True
+
+    target["status"] = "done"
+    target["reply"] = reply_text.strip()
+    target["replied_at"] = _now_iso()
+
+    next_item = None
+    turns_left = int(target.get("turns_left") or 0)
+    meeting_id = target.get("meeting_id")
+    max_turns = int(target.get("max_turns") or 1)
+    turn_index = int(target.get("turn_index") or 1)
+
+    # Infinite loop guard #1 & #3: turns_left > 0, turn_index < max_turns <= 10, and no other pending turn in this meeting.
+    if meeting_id and turns_left > 0 and turn_index < max_turns <= 10:
+        has_pending = any(
+            it.get("meeting_id") == meeting_id and it.get("status") == "pending"
+            for it in items
+        )
+        if not has_pending:
+            next_turn = turn_index + 1
+            next_left = turns_left - 1
+            next_source = _next_meeting_source(str(target.get("source") or "agent-room"))
+            topic = target.get("topic") or ""
+            next_msg = (
+                f"[자동 회의 {next_turn}/{max_turns}] 주제: {topic}\n\n"
+                f"직전 답변:\n{target['reply']}"
+            )
+            next_item = {
+                "id": f"msg_{uuid.uuid4().hex[:12]}",
+                "message": next_msg,
+                "source": next_source,
+                "status": "pending",
+                "reply": None,
+                "created_at": _now_iso(),
+                "replied_at": None,
+                "acked": False,
+                "meeting_id": meeting_id,
+                "topic": topic,
+                "turn_index": next_turn,
+                "max_turns": max_turns,
+                "turns_left": next_left,
+            }
+            items.append(next_item)
+
+    return target, next_item, False
+
+
 @app.post("/api/muse-chat/reply")
 def muse_reply(body: ReplyRequest, auth: dict = Depends(require_auth)):
-    next_item = None
     with _state_lock:
         items = _load_items()
-        target = next((it for it in items if it.get("id") == body.id), None)
-        if not target:
-            raise HTTPException(status_code=404, detail="Item not found")
-
-        # Infinite loop guard #2: duplicate /reply on an already-done item must not regenerate next turn.
-        if target.get("status") != "pending":
-            return {"ok": True, "item": target, "next_item": None, "duplicate_ignored": True}
-
-        target["status"] = "done"
-        target["reply"] = body.reply.strip()
-        target["replied_at"] = _now_iso()
-
-        turns_left = int(target.get("turns_left") or 0)
-        meeting_id = target.get("meeting_id")
-        max_turns = int(target.get("max_turns") or 1)
-        turn_index = int(target.get("turn_index") or 1)
-
-        # Infinite loop guard #1 & #3: turns_left > 0, turn_index < max_turns <= 10, and no other pending turn in this meeting.
-        if meeting_id and turns_left > 0 and turn_index < max_turns <= 10:
-            has_pending = any(
-                it.get("meeting_id") == meeting_id and it.get("status") == "pending"
-                for it in items
-            )
-            if not has_pending:
-                next_turn = turn_index + 1
-                next_left = turns_left - 1
-                next_source = "pickle" if target.get("source") in ("web", "agent-room") else "agent-room"
-                topic = target.get("topic") or ""
-                next_msg = (
-                    f"[자동 회의 {next_turn}/{max_turns}] 주제: {topic}\n\n"
-                    f"직전 답변:\n{target['reply']}"
-                )
-                next_item = {
-                    "id": f"msg_{uuid.uuid4().hex[:12]}",
-                    "message": next_msg,
-                    "source": next_source,
-                    "status": "pending",
-                    "reply": None,
-                    "created_at": _now_iso(),
-                    "replied_at": None,
-                    "acked": False,
-                    "meeting_id": meeting_id,
-                    "topic": topic,
-                    "turn_index": next_turn,
-                    "max_turns": max_turns,
-                    "turns_left": next_left,
-                }
-                items.append(next_item)
-
+        target, next_item, duplicate_ignored = _apply_reply_locked(items, body.id, body.reply)
         _save_items(items)
-    return {"ok": True, "item": target, "next_item": next_item, "duplicate_ignored": False}
+
+    # If the next turn belongs to Gemini, call Gemini outside the lock and advance the meeting.
+    if next_item and next_item.get("source") == "gemini":
+        gemini_reply = _call_gemini(next_item["message"])
+        with _state_lock:
+            items = _load_items()
+            _, after_gemini, _ = _apply_reply_locked(items, next_item["id"], gemini_reply)
+            _save_items(items)
+        next_item = after_gemini
+
+    return {"ok": True, "item": target, "next_item": next_item, "duplicate_ignored": duplicate_ignored}
 
 
 @app.get("/api/muse-chat/replies")

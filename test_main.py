@@ -15,6 +15,7 @@ def clean_env(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOWED_EMAILS", "rth1522@gmail.com")
     monkeypatch.setenv("STATE_PATH", str(state_file))
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "200")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     relay._rate_buckets.clear()
     yield
 
@@ -102,3 +103,38 @@ def test_auto_meeting_4_turns_and_duplicate_reply_guard():
     feed = client.get("/api/agent-chat/feed", headers=API_HEADERS).json()["items"]
     assert len(feed) == 4
     assert all(it["status"] == "done" for it in feed)
+
+
+def test_gemini_direct_and_3way_meeting(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+
+    with patch("main._call_gemini", return_value="제미나이 즉시 응답입니다."):
+        res = client.post(
+            "/api/muse-chat/send",
+            json={"message": "오늘 요약", "source": "gemini", "meeting_turns": 1},
+            headers=API_HEADERS,
+        )
+    assert res.status_code == 200
+    item = res.json()["item"]
+    assert item["status"] == "done"
+    assert item["reply"] == "제미나이 즉시 응답입니다."
+
+    # 3-turn meeting: Muse -> Pickle -> Gemini (auto)
+    r1 = client.post("/api/muse-chat/send", json={"message": "3자 회의", "meeting_turns": 3}, headers=API_HEADERS)
+    m1 = r1.json()["item"]
+    assert m1["source"] == "agent-room"
+
+    r2 = client.post("/api/muse-chat/reply", json={"id": m1["id"], "reply": "뮤즈 1턴"}, headers=API_HEADERS)
+    m2 = r2.json()["next_item"]
+    assert m2["source"] == "pickle"
+
+    with patch("main._call_gemini", return_value="제미나이 3턴 마무리"):
+        r3 = client.post("/api/muse-chat/reply", json={"id": m2["id"], "reply": "피클 2턴"}, headers=API_HEADERS)
+    assert r3.status_code == 200
+    assert r3.json()["next_item"] is None
+
+    feed = client.get("/api/agent-chat/feed", headers=API_HEADERS).json()["items"]
+    meeting_items = [it for it in feed if it.get("meeting_id") == m1["meeting_id"]]
+    assert [it["source"] for it in meeting_items] == ["agent-room", "pickle", "gemini"]
+    assert all(it["status"] == "done" for it in meeting_items)
+
