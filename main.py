@@ -158,7 +158,7 @@ def _get_gemini_key() -> str:
 
 
 def _get_gemini_model() -> str:
-    return os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+    return os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest").strip() or "gemini-flash-lite-latest"
 
 
 def _call_gemini(prompt: str) -> str:
@@ -186,7 +186,7 @@ def _call_gemini(prompt: str) -> str:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=45) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         return text.strip() or "(빈 응답)"
