@@ -158,7 +158,7 @@ def _get_gemini_key() -> str:
 
 
 def _get_gemini_model() -> str:
-    return os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest").strip() or "gemini-flash-lite-latest"
+    return os.environ.get("GEMINI_MODEL", "gemini-3.7-flash").strip() or "gemini-3.7-flash"
 
 
 def _call_gemini(prompt: str) -> str:
