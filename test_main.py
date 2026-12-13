@@ -1,0 +1,104 @@
+import os
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+import main as relay
+
+
+@pytest.fixture(autouse=True)
+def clean_env(tmp_path, monkeypatch):
+    state_file = tmp_path / "state.json"
+    monkeypatch.setenv("RELAY_SHARED_KEY", "test-shared-key-at-least-32-chars-long-12345")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+    monkeypatch.setenv("ALLOWED_EMAILS", "rth1522@gmail.com")
+    monkeypatch.setenv("STATE_PATH", str(state_file))
+    monkeypatch.setenv("RATE_LIMIT_PER_MIN", "200")
+    relay._rate_buckets.clear()
+    yield
+
+
+client = TestClient(relay.app)
+API_HEADERS = {"X-API-Key": "test-shared-key-at-least-32-chars-long-12345"}
+
+
+def test_google_login_and_session_token():
+    with patch("main.google_id_token.verify_oauth2_token") as mock_verify:
+        mock_verify.return_value = {
+            "email": "rth1522@gmail.com",
+            "email_verified": True,
+            "name": "태현",
+        }
+        res = client.post("/api/auth/google", json={"credential": "fake-id-token"})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ok"] is True
+    token = data["token"]
+
+    # Session token works for protected routes
+    feed = client.get("/api/agent-chat/feed", headers={"Authorization": f"Bearer {token}"})
+    assert feed.status_code == 200
+
+
+def test_auth_key_rejected_when_missing_or_wrong():
+    assert client.get("/api/muse-chat/pending").status_code == 401
+    assert client.get("/api/muse-chat/pending", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/api/agent-chat/feed", headers={"Authorization": "Bearer bad.token"}).status_code == 401
+
+
+def test_out_of_range_meeting_turns_422():
+    res0 = client.post("/api/muse-chat/send", json={"message": "주제", "meeting_turns": 0}, headers=API_HEADERS)
+    res11 = client.post("/api/muse-chat/send", json={"message": "주제", "meeting_turns": 11}, headers=API_HEADERS)
+    assert res0.status_code == 422
+    assert res11.status_code == 422
+
+
+def test_auto_meeting_4_turns_and_duplicate_reply_guard():
+    # Turn 1: created as agent-room (for Muse)
+    r1 = client.post("/api/muse-chat/send", json={"message": "신규 수익 아이디어", "meeting_turns": 4}, headers=API_HEADERS)
+    assert r1.status_code == 200
+    item1 = r1.json()["item"]
+    assert item1["source"] == "agent-room"
+    assert item1["turn_index"] == 1
+    assert item1["turns_left"] == 3
+    assert "[자동 회의 1/4] 주제: 신규 수익 아이디어" in item1["message"]
+
+    # Reply 1 -> queues Turn 2 for pickle
+    rep1 = client.post("/api/muse-chat/reply", json={"id": item1["id"], "reply": "뮤즈 1안입니다."}, headers=API_HEADERS)
+    assert rep1.status_code == 200
+    item2 = rep1.json()["next_item"]
+    assert item2["source"] == "pickle"
+    assert item2["turn_index"] == 2
+    assert item2["turns_left"] == 2
+    assert "뮤즈 1안입니다." in item2["message"]
+
+    # Duplicate reply on item1 must NOT regenerate Turn 2
+    dup = client.post("/api/muse-chat/reply", json={"id": item1["id"], "reply": "중복 답변"}, headers=API_HEADERS)
+    assert dup.status_code == 200
+    assert dup.json()["duplicate_ignored"] is True
+    assert dup.json()["next_item"] is None
+
+    # Reply 2 -> queues Turn 3 for agent-room
+    rep2 = client.post("/api/muse-chat/reply", json={"id": item2["id"], "reply": "피클 2안입니다."}, headers=API_HEADERS)
+    item3 = rep2.json()["next_item"]
+    assert item3["source"] == "agent-room"
+    assert item3["turn_index"] == 3
+    assert item3["turns_left"] == 1
+
+    # Reply 3 -> queues Turn 4 for pickle
+    rep3 = client.post("/api/muse-chat/reply", json={"id": item3["id"], "reply": "뮤즈 3안입니다."}, headers=API_HEADERS)
+    item4 = rep3.json()["next_item"]
+    assert item4["source"] == "pickle"
+    assert item4["turn_index"] == 4
+    assert item4["turns_left"] == 0
+
+    # Reply 4 -> turns_left == 0, meeting ends (no Turn 5)
+    rep4 = client.post("/api/muse-chat/reply", json={"id": item4["id"], "reply": "피클 최종 정리입니다."}, headers=API_HEADERS)
+    assert rep4.status_code == 200
+    assert rep4.json()["next_item"] is None
+
+    # Feed has all 4 turns
+    feed = client.get("/api/agent-chat/feed", headers=API_HEADERS).json()["items"]
+    assert len(feed) == 4
+    assert all(it["status"] == "done" for it in feed)
