@@ -26,7 +26,7 @@ def _now_iso() -> str:
 
 
 def _get_shared_key() -> str:
-    return os.environ.get("RELAY_SHARED_KEY", "")
+    return os.environ.get("RELAY_SHARED_KEY", "").strip()
 
 
 def _get_session_secret() -> bytes:
