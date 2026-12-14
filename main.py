@@ -461,6 +461,7 @@ def _get_board_state_path() -> Path:
 
 
 _gh_lock = threading.Lock()
+_gh_last_error: str = ""
 
 
 def _get_gh_token() -> str:
@@ -472,8 +473,10 @@ def _get_gh_repo() -> str:
 
 
 def _gh_request(method: str, rel_path: str, payload: Optional[dict] = None) -> Optional[dict]:
+    global _gh_last_error
     token = _get_gh_token()
     if not token:
+        _gh_last_error = "no_token"
         return None
     repo = _get_gh_repo()
     url = f"https://api.github.com/repos/{repo}/contents/data/{rel_path.lstrip('/')}"
@@ -491,12 +494,13 @@ def _gh_request(method: str, rel_path: str, payload: Optional[dict] = None) -> O
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
+            _gh_last_error = ""
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return None
+        _gh_last_error = f"http_{exc.code}"
         return None
-    except Exception:
+    except Exception as exc:
+        _gh_last_error = f"err_{type(exc).__name__}"
         return None
 
 
@@ -603,6 +607,18 @@ class BoardItemCreate(BaseModel):
     link: Optional[str] = None
     address: Optional[str] = None
     badge: Optional[str] = None
+
+
+@app.get("/api/board/storage-status")
+def get_board_storage_status():
+    res = _gh_request("GET", "board_data.json")
+    return {
+        "has_token": bool(_get_gh_token()),
+        "token_len": len(_get_gh_token()),
+        "gh_ok": res is not None,
+        "gh_last_error": _gh_last_error,
+        "local_exists": _get_board_state_path().exists(),
+    }
 
 
 @app.get("/api/board/data")
