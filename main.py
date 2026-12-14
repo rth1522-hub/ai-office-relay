@@ -460,10 +460,90 @@ def _get_board_state_path() -> Path:
     return Path(os.environ.get("BOARD_STATE_PATH", "/tmp/ai_office_board_state.json"))
 
 
+_gh_lock = threading.Lock()
+
+
+def _get_gh_token() -> str:
+    return os.environ.get("GITHUB_DATA_TOKEN", "").strip()
+
+
+def _get_gh_repo() -> str:
+    return os.environ.get("GITHUB_DATA_REPO", "rth1522-hub/ai-office-relay").strip()
+
+
+def _gh_request(method: str, rel_path: str, payload: Optional[dict] = None) -> Optional[dict]:
+    token = _get_gh_token()
+    if not token:
+        return None
+    repo = _get_gh_repo()
+    url = f"https://api.github.com/repos/{repo}/contents/data/{rel_path.lstrip('/')}"
+    data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data_bytes,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "ai-office-relay",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        return None
+    except Exception:
+        return None
+
+
+def _gh_get_bytes(rel_path: str) -> Optional[bytes]:
+    res = _gh_request("GET", rel_path)
+    if not res or "content" not in res:
+        return None
+    try:
+        return base64.b64decode(res["content"])
+    except Exception:
+        return None
+
+
+def _gh_put_bytes(rel_path: str, raw_bytes: bytes, message: str) -> None:
+    if not _get_gh_token():
+        return
+    with _gh_lock:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        for _ in range(2):
+            existing = _gh_request("GET", rel_path)
+            payload = {"message": message, "content": b64}
+            if existing and existing.get("sha"):
+                payload["sha"] = existing["sha"]
+            res = _gh_request("PUT", rel_path, payload)
+            if res is not None:
+                return
+
+
+def _gh_put_async(rel_path: str, raw_bytes: bytes, message: str) -> None:
+    if not _get_gh_token():
+        return
+    t = threading.Thread(target=_gh_put_bytes, args=(rel_path, raw_bytes, message), daemon=True)
+    t.start()
+
+
 def _load_board_data() -> dict:
     path = _get_board_state_path()
     if not path.exists():
-        return {"items": [], "ledgers": [], "requests": []}
+        gh_bytes = _gh_get_bytes("board_data.json")
+        if gh_bytes:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(gh_bytes)
+            except OSError:
+                pass
+    if not path.exists():
+        return {"items": [], "ledgers": [], "requests": [], "flyer_requests": []}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -471,18 +551,21 @@ def _load_board_data() -> dict:
                 "items": data.get("items", []),
                 "ledgers": data.get("ledgers", []),
                 "requests": data.get("requests", []),
+                "flyer_requests": data.get("flyer_requests", []),
             }
-        return {"items": [], "ledgers": [], "requests": []}
+        return {"items": [], "ledgers": [], "requests": [], "flyer_requests": []}
     except (OSError, json.JSONDecodeError):
-        return {"items": [], "ledgers": [], "requests": []}
+        return {"items": [], "ledgers": [], "requests": [], "flyer_requests": []}
 
 
 def _save_board_data(data: dict) -> None:
     path = _get_board_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+    _gh_put_async("board_data.json", text.encode("utf-8"), "sync board_data.json")
 
 
 class BoardLedgerRequest(BaseModel):
@@ -619,7 +702,8 @@ def complete_board_ledger(body: CompleteLedgerRequest, request: Request, auth: d
             pdf_dir = _get_board_state_path().parent / "board_pdfs"
             pdf_dir.mkdir(parents=True, exist_ok=True)
             (pdf_dir / f"{ledger_id}.pdf").write_bytes(pdf_bytes)
-            base_url = str(request.base_url).rstrip("/")
+            _gh_put_async(f"board_pdfs/{ledger_id}.pdf", pdf_bytes, f"add {ledger_id}.pdf")
+            base_url = str(request.base_url).rstrip("/").replace("http://", "https://")
             pdf_url = f"{base_url}/api/board/pdf/{ledger_id}"
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid pdfBase64: {exc}")
@@ -693,6 +777,11 @@ def get_board_pdf(ledger_id: str):
     if not ledger_id.replace("-", "").isalnum():
         raise HTTPException(status_code=400, detail="Invalid ledger_id")
     pdf_path = _get_board_state_path().parent / "board_pdfs" / f"{ledger_id}.pdf"
+    if not pdf_path.exists():
+        gh_bytes = _gh_get_bytes(f"board_pdfs/{ledger_id}.pdf")
+        if gh_bytes:
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            pdf_path.write_bytes(gh_bytes)
     if not pdf_path.exists():
         raise HTTPException(status_code=404, detail="PDF not found")
     return Response(
@@ -833,6 +922,7 @@ def complete_board_flyer(body: FlyerComplete, request: Request, auth: dict = Dep
     flyer_dir = _get_board_state_path().parent / "board_flyers"
     flyer_dir.mkdir(parents=True, exist_ok=True)
     (flyer_dir / f"{flyer_id}.jpg").write_bytes(jpg_bytes)
+    _gh_put_async(f"board_flyers/{flyer_id}.jpg", jpg_bytes, f"add {flyer_id}.jpg")
 
     base = str(request.base_url).rstrip("/").replace("http://", "https://")
     flyer_url = f"{base}/api/board/flyer/{flyer_id}"
@@ -859,6 +949,11 @@ def get_board_flyer(flyer_id: str):
     if not flyer_id.replace("-", "").isalnum():
         raise HTTPException(status_code=400, detail="Invalid flyer_id")
     p = _get_board_state_path().parent / "board_flyers" / f"{flyer_id}.jpg"
+    if not p.exists():
+        gh_bytes = _gh_get_bytes(f"board_flyers/{flyer_id}.jpg")
+        if gh_bytes:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(gh_bytes)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Flyer not found")
     return Response(
