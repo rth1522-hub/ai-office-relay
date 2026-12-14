@@ -742,6 +742,132 @@ def delete_board_item(item_id: str, request: Request):
     return {"ok": True, "deleted": deleted}
 
 
+class FlyerRequest(BaseModel):
+    item_id: str
+    title: str = ""
+    address: str = ""
+    photos_base64: list[str] = Field(default_factory=list)
+    item_meta: dict = Field(default_factory=dict)
+
+
+class FlyerComplete(BaseModel):
+    request_id: str
+    item_id: str
+    jpg_base64: str
+
+
+@app.post("/api/board/request-flyer")
+def request_board_flyer(body: FlyerRequest, request: Request):
+    _check_rate_limit(request)
+    if not body.photos_base64:
+        raise HTTPException(status_code=400, detail="사진을 1장 이상 업로드해주세요.")
+    now = _now_iso()
+    req_id = f"flyer-req-{uuid.uuid4().hex[:8]}"
+
+    flyer_dir = _get_board_state_path().parent / "board_flyers"
+    flyer_dir.mkdir(parents=True, exist_ok=True)
+    photo_files = []
+    for idx, b64 in enumerate(body.photos_base64[:4]):
+        raw = b64.split(",", 1)[1] if "," in b64 else b64
+        ext = "png" if "image/png" in b64[:40] else "jpg"
+        fname = f"{req_id}_photo_{idx}.{ext}"
+        try:
+            (flyer_dir / fname).write_bytes(base64.b64decode(raw))
+            photo_files.append(fname)
+        except Exception:
+            pass
+
+    req_entry = {
+        "id": req_id,
+        "item_id": body.item_id,
+        "title": body.title,
+        "address": body.address,
+        "photo_files": photo_files,
+        "item_meta": body.item_meta,
+        "status": "pending",
+        "created_at": now,
+    }
+    inbox_item = {
+        "id": str(uuid.uuid4()),
+        "room_id": "board-flyer",
+        "author": "유태현(매물보드)",
+        "category": "flyer_request",
+        "title": f"매물장 JPG 제작 요청: {body.title or body.address or body.item_id}",
+        "content": json.dumps(req_entry, ensure_ascii=False),
+        "created_at": now,
+        "status": "pending",
+        "pickle_response": None,
+        "responded_at": None,
+    }
+    with _state_lock:
+        bdata = _load_board_data()
+        bdata.setdefault("flyer_requests", []).insert(0, req_entry)
+        _save_board_data(bdata)
+        items = _load_items()
+        items.insert(0, inbox_item)
+        _save_items(items)
+
+    return {"ok": True, "request": req_entry}
+
+
+@app.get("/api/board/flyer-photo/{filename}")
+def get_flyer_photo(filename: str):
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    p = _get_board_state_path().parent / "board_flyers" / filename
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Photo not found")
+    media = "image/png" if filename.endswith(".png") else "image/jpeg"
+    return Response(content=p.read_bytes(), media_type=media)
+
+
+@app.post("/api/board/complete-flyer")
+def complete_board_flyer(body: FlyerComplete, request: Request, auth: dict = Depends(require_auth)):
+    raw_b64 = body.jpg_base64.split(",", 1)[1] if "," in body.jpg_base64 else body.jpg_base64
+    try:
+        jpg_bytes = base64.b64decode(raw_b64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid jpg_base64")
+
+    flyer_id = f"flyer-{uuid.uuid4().hex[:8]}"
+    flyer_dir = _get_board_state_path().parent / "board_flyers"
+    flyer_dir.mkdir(parents=True, exist_ok=True)
+    (flyer_dir / f"{flyer_id}.jpg").write_bytes(jpg_bytes)
+
+    base = str(request.base_url).rstrip("/").replace("http://", "https://")
+    flyer_url = f"{base}/api/board/flyer/{flyer_id}"
+
+    with _state_lock:
+        bdata = _load_board_data()
+        for r in bdata.get("flyer_requests", []):
+            if r.get("id") == body.request_id:
+                r["status"] = "completed"
+                r["flyerUrl"] = flyer_url
+                r["completed_at"] = _now_iso()
+                break
+        for it in bdata.get("items", []):
+            if it.get("id") == body.item_id:
+                it["flyerJpg"] = flyer_url
+                break
+        _save_board_data(bdata)
+
+    return {"ok": True, "flyerUrl": flyer_url}
+
+
+@app.get("/api/board/flyer/{flyer_id}")
+def get_board_flyer(flyer_id: str):
+    if not flyer_id.replace("-", "").isalnum():
+        raise HTTPException(status_code=400, detail="Invalid flyer_id")
+    p = _get_board_state_path().parent / "board_flyers" / f"{flyer_id}.jpg"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Flyer not found")
+    return Response(
+        content=p.read_bytes(),
+        media_type="image/jpeg",
+        headers={"Content-Disposition": f'inline; filename="{flyer_id}.jpg"'},
+    )
+
+
 
 
 @app.get("/api/agent-chat/feed")
