@@ -29,7 +29,7 @@
       "link": "",
       "ledgerPdf": "https://ai-office-relay-f0mv.onrender.com/api/board/pdf/ledger-c54b08f8",
       "ledgerSummary": "대전 서구 괴정동 135-2 (1동) · 795.31㎡ · 지상5층 · 2종일반주거지역",
-      "flyerJpg": "https://ai-office-relay-f0mv.onrender.com/api/board/flyer/flyer-b1d3e30d"
+      "flyerJpg": "https://ai-office-relay-f0mv.onrender.com/api/board/flyer/flyer-7cb7f240"
     },
     {
       "id": "item-d1c5dff4",
@@ -22678,8 +22678,8 @@
       },
       "status": "completed",
       "created_at": "2026-12-14T23:01:50.817991+00:00",
-      "flyerUrl": "https://ai-office-relay-f0mv.onrender.com/api/board/flyer/flyer-b1d3e30d",
-      "completed_at": "2026-12-14T23:05:51.076653+00:00"
+      "flyerUrl": "https://ai-office-relay-f0mv.onrender.com/api/board/flyer/flyer-7cb7f240",
+      "completed_at": "2026-12-14T23:10:53.912500+00:00"
     },
     {
       "id": "flyer-req-9ae72a34",
