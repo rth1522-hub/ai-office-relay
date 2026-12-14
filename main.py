@@ -729,6 +729,21 @@ def add_board_item(body: BoardItemCreate, request: Request):
     return {"ok": True, "item": new_item}
 
 
+@app.delete("/api/board/items/{item_id}")
+def delete_board_item(item_id: str, request: Request):
+    _check_rate_limit(request)
+    with _state_lock:
+        bdata = _load_board_data()
+        orig_len = len(bdata.get("items", []))
+        bdata["items"] = [it for it in bdata.get("items", []) if it.get("id") != item_id]
+        deleted = orig_len - len(bdata["items"])
+        if deleted > 0:
+            _save_board_data(bdata)
+    return {"ok": True, "deleted": deleted}
+
+
+
+
 @app.get("/api/agent-chat/feed")
 def agent_chat_feed(auth: dict = Depends(require_auth)):
     with _state_lock:
