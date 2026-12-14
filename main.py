@@ -16,6 +16,7 @@ from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, Field
@@ -455,8 +456,284 @@ def muse_ack(body: AckRequest, auth: dict = Depends(require_auth)):
     return {"ok": True, "acked_count": updated}
 
 
+def _get_board_state_path() -> Path:
+    return Path(os.environ.get("BOARD_STATE_PATH", "/tmp/ai_office_board_state.json"))
+
+
+def _load_board_data() -> dict:
+    path = _get_board_state_path()
+    if not path.exists():
+        return {"items": [], "ledgers": [], "requests": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "items": data.get("items", []),
+                "ledgers": data.get("ledgers", []),
+                "requests": data.get("requests", []),
+            }
+        return {"items": [], "ledgers": [], "requests": []}
+    except (OSError, json.JSONDecodeError):
+        return {"items": [], "ledgers": [], "requests": []}
+
+
+def _save_board_data(data: dict) -> None:
+    path = _get_board_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class BoardLedgerRequest(BaseModel):
+    address: str = Field(..., min_length=2, max_length=500)
+    title: Optional[str] = Field(default="", max_length=200)
+    cat: Optional[str] = Field(default="hostel", max_length=50)
+    gu: Optional[str] = Field(default="종로구", max_length=50)
+    price: Optional[str] = Field(default="", max_length=100)
+    note: Optional[str] = Field(default="", max_length=1000)
+    requester: Optional[str] = Field(default="사무실", max_length=100)
+
+
+class CompleteLedgerRequest(BaseModel):
+    request_id: str = Field(..., min_length=1)
+    status: Literal["completed", "not_found", "failed"]
+    pdfUrl: Optional[str] = ""
+    pdfBase64: Optional[str] = None
+    grossFloorArea: Optional[str] = ""
+    floors: Optional[str] = ""
+    structure: Optional[str] = ""
+    useBreakdown: Optional[list] = None
+    hostelSuitability: Optional[str] = ""
+    summary: Optional[str] = ""
+
+
+class BoardItemCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    cat: str = Field(default="hostel", max_length=50)
+    gu: str = Field(default="종로구", max_length=50)
+    price: int = Field(default=0)
+    priceLabel: Optional[str] = None
+    specs: Optional[list[list[str]]] = None
+    station: Optional[str] = None
+    note: Optional[str] = None
+    link: Optional[str] = None
+    address: Optional[str] = None
+    badge: Optional[str] = None
+
+
+@app.get("/api/board/data")
+def get_board_data(request: Request):
+    _check_rate_limit(request)
+    with _state_lock:
+        data = _load_board_data()
+    return {"ok": True, "data": data}
+
+
+@app.post("/api/board/request-ledger")
+def request_board_ledger(body: BoardLedgerRequest, request: Request):
+    _check_rate_limit(request)
+    now = _now_iso()
+    clean_addr = body.address.strip()
+    clean_title = body.title.strip() or f"{body.gu} 매물"
+    req_id = f"req-{uuid.uuid4().hex[:8]}"
+
+    req_entry = {
+        "id": req_id,
+        "address": clean_addr,
+        "title": clean_title,
+        "cat": body.cat,
+        "gu": body.gu,
+        "price": body.price.strip(),
+        "note": body.note.strip(),
+        "requester": body.requester or "사무실",
+        "created_at": now,
+        "status": "pending",
+        "pdfUrl": "",
+        "summary": "세움터 발급 대기 중",
+    }
+
+    pickle_msg = (
+        f"[세움터 건축물대장 발급 요청]\n"
+        f"• 주소: {clean_addr}\n"
+        f"• 매물명: {clean_title}\n"
+        f"• 구분: {body.cat} ({body.gu})\n"
+        f"• 요청자: {body.requester or '사무실'}"
+    )
+
+    pickle_item = {
+        "id": str(uuid.uuid4()),
+        "message": pickle_msg,
+        "source": "pickle",
+        "meeting_turns": 1,
+        "turns_left": 0,
+        "turn_index": 1,
+        "meeting_id": None,
+        "topic": "세움터 대장 발급",
+        "created_at": now,
+        "status": "pending",
+        "reply": None,
+        "acked": False,
+        "category": "ledger_request",
+        "address": clean_addr,
+        "board_request_id": req_id,
+    }
+
+    with _state_lock:
+        bdata = _load_board_data()
+        bdata["requests"].insert(0, req_entry)
+        bdata.setdefault("items", []).insert(0, {
+            "id": req_id,
+            "cat": body.cat,
+            "gu": body.gu,
+            "title": clean_title,
+            "price": 0,
+            "priceLabel": body.price.strip() or "대장 발급 확인 중",
+            "badge": "세움터 발급 진행 중",
+            "specs": [["상태", "세움터 대장 발급 대기"], ["구분", body.cat]],
+            "address": clean_addr,
+            "station": "",
+            "note": body.note.strip() or "사무실 보드에서 대장 발급을 요청했습니다.",
+            "date": f"요청 {now[:10]}",
+            "link": "",
+            "ledgerPdf": "",
+            "ledgerSummary": "세움터 대장 발급 대기 중",
+        })
+        _save_board_data(bdata)
+
+        items = _load_items()
+        items.append(pickle_item)
+        _save_items(items)
+
+    return {"ok": True, "request": req_entry, "message": "세움터 대장 발급 요청이 접수되었습니다."}
+
+
+@app.post("/api/board/complete-ledger")
+def complete_board_ledger(body: CompleteLedgerRequest, request: Request, auth: dict = Depends(require_auth)):
+    ledger_id = f"ledger-{uuid.uuid4().hex[:8]}"
+    pdf_url = body.pdfUrl or ""
+
+    if body.pdfBase64:
+        try:
+            pdf_bytes = base64.b64decode(body.pdfBase64)
+            pdf_dir = _get_board_state_path().parent / "board_pdfs"
+            pdf_dir.mkdir(parents=True, exist_ok=True)
+            (pdf_dir / f"{ledger_id}.pdf").write_bytes(pdf_bytes)
+            base_url = str(request.base_url).rstrip("/")
+            pdf_url = f"{base_url}/api/board/pdf/{ledger_id}"
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid pdfBase64: {exc}")
+
+    with _state_lock:
+        bdata = _load_board_data()
+        found = False
+        target_addr = ""
+        for r in bdata.get("requests", []):
+            if r.get("id") == body.request_id:
+                r["status"] = body.status
+                r["pdfUrl"] = pdf_url
+                r["summary"] = body.summary or ""
+                r["completed_at"] = _now_iso()
+                target_addr = r.get("address", "")
+                found = True
+                break
+
+        if not found:
+            raise HTTPException(status_code=404, detail="Request not found")
+
+        ledger_entry = {
+            "id": ledger_id,
+            "requestId": body.request_id,
+            "address": target_addr,
+            "status": body.status,
+            "pdfUrl": pdf_url,
+            "grossFloorArea": body.grossFloorArea or "",
+            "floors": body.floors or "",
+            "structure": body.structure or "",
+            "useBreakdown": body.useBreakdown or [],
+            "hostelSuitability": body.hostelSuitability or "",
+            "updated_at": _now_iso(),
+        }
+        bdata.setdefault("ledgers", []).insert(0, ledger_entry)
+
+        # Also update or add matching item in bdata["items"]
+        matched_item = None
+        for it in bdata.get("items", []):
+            if it.get("id") == body.request_id or it.get("address") == target_addr:
+                matched_item = it
+                break
+        if matched_item:
+            matched_item["ledgerPdf"] = pdf_url
+            matched_item["ledgerSummary"] = body.summary or ""
+            matched_item["badge"] = "건축물대장 발급완료" if body.status == "completed" else "대장 미확인"
+        else:
+            gu = "중구" if "중구" in target_addr else "종로구"
+            bdata.setdefault("items", []).insert(0, {
+                "id": body.request_id,
+                "cat": "hostel",
+                "gu": gu,
+                "title": target_addr,
+                "price": 0,
+                "priceLabel": "대장 발급 완료" if body.status == "completed" else "확인 필요",
+                "badge": "건축물대장 발급완료" if body.status == "completed" else "대장 확인 필요",
+                "specs": [["연면적", body.grossFloorArea or "-"], ["층수", body.floors or "-"], ["구조", body.structure or "-"]],
+                "address": target_addr,
+                "note": body.hostelSuitability or body.summary or "",
+                "date": f"발급 {_now_iso()[:10]}",
+                "ledgerPdf": pdf_url,
+                "ledgerSummary": body.summary or "",
+            })
+        _save_board_data(bdata)
+
+    return {"ok": True, "ledger": ledger_entry}
+
+
+@app.get("/api/board/pdf/{ledger_id}")
+def get_board_pdf(ledger_id: str):
+    if not ledger_id.replace("-", "").isalnum():
+        raise HTTPException(status_code=400, detail="Invalid ledger_id")
+    pdf_path = _get_board_state_path().parent / "board_pdfs" / f"{ledger_id}.pdf"
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="PDF not found")
+    return Response(
+        content=pdf_path.read_bytes(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{ledger_id}.pdf"'},
+    )
+
+
+@app.post("/api/board/items")
+def add_board_item(body: BoardItemCreate, request: Request):
+    _check_rate_limit(request)
+    now = _now_iso()
+    new_item = {
+        "id": f"item-{uuid.uuid4().hex[:8]}",
+        "cat": body.cat,
+        "gu": body.gu,
+        "title": body.title,
+        "price": body.price,
+        "priceLabel": body.priceLabel,
+        "specs": body.specs or [],
+        "station": body.station,
+        "note": body.note,
+        "link": body.link,
+        "address": body.address,
+        "badge": body.badge,
+        "date": f"등록 {now[:10]}",
+    }
+    with _state_lock:
+        bdata = _load_board_data()
+        bdata.setdefault("items", []).insert(0, new_item)
+        _save_board_data(bdata)
+
+    return {"ok": True, "item": new_item}
+
+
 @app.get("/api/agent-chat/feed")
 def agent_chat_feed(auth: dict = Depends(require_auth)):
     with _state_lock:
         items = _load_items()
     return {"ok": True, "items": items}
+
+
+

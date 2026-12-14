@@ -138,3 +138,51 @@ def test_gemini_direct_and_3way_meeting(monkeypatch):
     assert [it["source"] for it in meeting_items] == ["agent-room", "pickle", "gemini"]
     assert all(it["status"] == "done" for it in meeting_items)
 
+
+def test_board_data_and_ledger_request():
+    # 1. Get initial board data
+    res = client.get("/api/board/data")
+    assert res.status_code == 200
+    data = res.json()["data"]
+    assert "items" in data
+    assert "ledgers" in data
+    assert "requests" in data
+
+    # 2. Request ledger
+    req_body = {
+        "address": "종로구 관철동 12-7",
+        "title": "관철동 상가",
+        "cat": "hostel",
+        "gu": "종로구",
+        "price": "보증금 1억 / 월세 750만",
+        "note": "테스트 요청",
+        "requester": "유태현",
+    }
+    r = client.post("/api/board/request-ledger", json=req_body)
+    assert r.status_code == 200
+    req_id = r.json()["request"]["id"]
+
+    # 3. Check pending items for pickle
+    pend = client.get("/api/muse-chat/pending?source=pickle", headers=API_HEADERS).json()["items"]
+    ledger_pends = [p for p in pend if p.get("category") == "ledger_request"]
+    assert len(ledger_pends) == 1
+    assert ledger_pends[0]["address"] == "종로구 관철동 12-7"
+
+    # 4. Complete ledger
+    comp_body = {
+        "request_id": req_id,
+        "status": "completed",
+        "pdfUrl": "ledger-docs/종로구_관철동_12-7_일반건축물대장.pdf",
+        "grossFloorArea": "281.51㎡",
+        "summary": "발급 완료",
+    }
+    comp = client.post("/api/board/complete-ledger", json=comp_body, headers=API_HEADERS)
+    assert comp.status_code == 200
+    assert comp.json()["ledger"]["status"] == "completed"
+
+    # 5. Check board data has updated request & ledger
+    updated = client.get("/api/board/data").json()["data"]
+    assert any(x["id"] == req_id and x["status"] == "completed" for x in updated["requests"])
+    assert any(x["address"] == "종로구 관철동 12-7" for x in updated["ledgers"])
+
+
