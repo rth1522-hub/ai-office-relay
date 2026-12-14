@@ -1,37 +1,6 @@
 {
   "items": [
     {
-      "id": "req-3c154c8d",
-      "cat": "hostel",
-      "gu": "중구",
-      "title": "충무로3가 2·3층 루프탑 전체 (대장·매물장 테스트)",
-      "price": 10000,
-      "priceLabel": "보증금 1억 / 월세 750만원",
-      "badge": "건축물대장 발급완료",
-      "specs": [
-        [
-          "연면적",
-          "795.31㎡ (1동)"
-        ],
-        [
-          "층수",
-          "지상 5층"
-        ],
-        [
-          "구조",
-          "철근콘크리트구조"
-        ]
-      ],
-      "address": "대전광역시 서구 괴정동 135-2",
-      "station": "충무로역 도보 2분",
-      "note": "매물장 JPG 제작 테스트용 카드입니다.",
-      "date": "발급 2026-12-15",
-      "link": "",
-      "ledgerPdf": "https://ai-office-relay-f0mv.onrender.com/api/board/pdf/ledger-c54b08f8",
-      "ledgerSummary": "대전 서구 괴정동 135-2 (1동) · 795.31㎡ · 지상5층 · 2종일반주거지역",
-      "flyerJpg": "https://ai-office-relay-f0mv.onrender.com/api/board/flyer/flyer-7cb7f240"
-    },
-    {
       "id": "item-d1c5dff4",
       "cat": "hostel",
       "gu": "중구",
