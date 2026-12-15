@@ -21,6 +21,8 @@ from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, Field
 
+import building_hub
+
 APP_NAME = "ai-office-relay"
 
 
@@ -536,16 +538,79 @@ def _gh_put_async(rel_path: str, raw_bytes: bytes, message: str) -> None:
     t.start()
 
 
+_restore_attempt_at: float = 0.0
+
+
+def _restore_board_data_from_github(force: bool = False) -> dict:
+    """GitHub data/board_data.json 을 로컬 상태 파일로 복구한다.
+
+    로컬 파일이 없거나, 비어 있거나(items 0), force=True 일 때만 덮어쓴다.
+    로컬에 더 많은 매물이 있으면 덮어쓰지 않는다(실수로 지운 데이터 보호).
+    """
+    global _restore_attempt_at
+    path = _get_board_state_path()
+    before = {"items": 0, "ledgers": 0}
+    local_data: Optional[dict] = None
+    if path.exists():
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                local_data = parsed
+                before = {
+                    "items": len(parsed.get("items") or []),
+                    "ledgers": len(parsed.get("ledgers") or []),
+                }
+        except (OSError, json.JSONDecodeError):
+            local_data = None
+
+    if not force and local_data is not None and before["items"] > 0:
+        return {"ok": True, "restored": False, "reason": "local_not_empty", "before": before, "after": before}
+
+    now = time.time()
+    if not force and now - _restore_attempt_at < 60:
+        return {"ok": False, "restored": False, "reason": "cooldown", "before": before, "after": before}
+    _restore_attempt_at = now
+
+    gh_bytes = _gh_get_bytes("board_data.json")
+    if not gh_bytes:
+        return {"ok": False, "restored": False, "reason": _gh_last_error or "github_unavailable", "before": before, "after": before}
+    try:
+        gh_data = json.loads(gh_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"ok": False, "restored": False, "reason": "github_data_invalid", "before": before, "after": before}
+    if not isinstance(gh_data, dict):
+        return {"ok": False, "restored": False, "reason": "github_data_invalid", "before": before, "after": before}
+
+    after = {
+        "items": len(gh_data.get("items") or []),
+        "ledgers": len(gh_data.get("ledgers") or []),
+    }
+    if local_data is not None and before["items"] > after["items"] and not force:
+        return {"ok": True, "restored": False, "reason": "local_has_more", "before": before, "after": before}
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".restore.tmp")
+        tmp.write_bytes(gh_bytes)
+        os.replace(tmp, path)
+    except OSError as exc:
+        return {"ok": False, "restored": False, "reason": f"write_failed_{type(exc).__name__}", "before": before, "after": before}
+
+    return {"ok": True, "restored": True, "reason": "github", "before": before, "after": after}
+
+
 def _load_board_data() -> dict:
     path = _get_board_state_path()
     if not path.exists():
-        gh_bytes = _gh_get_bytes("board_data.json")
-        if gh_bytes:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(gh_bytes)
-            except OSError:
-                pass
+        _restore_board_data_from_github()
+    else:
+        # 로컬 상태가 비어 있으면(재시작 초기 상태) GitHub 원본으로 되살린다.
+        try:
+            peek = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(peek, dict) and not (peek.get("items") or []):
+                _restore_board_data_from_github()
+        except (OSError, json.JSONDecodeError):
+            _restore_board_data_from_github()
     if not path.exists():
         return {"items": [], "ledgers": [], "requests": [], "flyer_requests": []}
     try:
@@ -607,6 +672,81 @@ class BoardItemCreate(BaseModel):
     link: Optional[str] = None
     address: Optional[str] = None
     badge: Optional[str] = None
+
+
+@app.get("/api/board/hub-status")
+def board_hub_status():
+    return {
+        "ok": True,
+        "hasKey": bool(building_hub.get_api_key()),
+        "dongCount": building_hub.legal_dong_count(),
+        "notice": building_hub.NOTICE,
+    }
+
+
+class LedgerLookupRequest(BaseModel):
+    address: str = Field(..., min_length=2, max_length=300)
+
+
+@app.post("/api/board/lookup-ledger")
+def board_lookup_ledger(body: LedgerLookupRequest, request: Request):
+    """주소 한 줄로 표제부·층별개요·용도지역을 바로 조회한다(건축HUB)."""
+    _check_rate_limit(request)
+    try:
+        return building_hub.lookup_ledger(body.address)
+    except building_hub.HubError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+
+
+class EstimateAddressRequest(BaseModel):
+    dong: Optional[str] = Field(default="", max_length=40)
+    gu: Optional[str] = Field(default="", max_length=40)
+    address: Optional[str] = Field(default="", max_length=300)
+    platArea: Optional[str] = Field(default="", max_length=40)
+    totArea: Optional[str] = Field(default="", max_length=40)
+    grndFlrCnt: Optional[str] = Field(default="", max_length=20)
+    ugrndFlrCnt: Optional[str] = Field(default="", max_length=20)
+    useAprDay: Optional[str] = Field(default="", max_length=20)
+    strct: Optional[str] = Field(default="", max_length=40)
+    mainPurps: Optional[str] = Field(default="", max_length=40)
+    title: Optional[str] = Field(default="", max_length=200)
+
+
+@app.post("/api/board/estimate-address")
+def board_estimate_address(body: EstimateAddressRequest, request: Request):
+    """동 이름 + 매물 스펙으로 지번 후보를 추정한다(건축HUB)."""
+    _check_rate_limit(request)
+    dong = (body.dong or "").strip()
+    gu = (body.gu or "").strip()
+    if not dong and body.address:
+        parsed = building_hub.parse_address(body.address)
+        dong = parsed.get("dong") or ""
+        gu = gu or (parsed.get("sigungu") or "")
+    if not dong:
+        raise HTTPException(status_code=422, detail="동 이름(예: 연지동)이 필요합니다.")
+    try:
+        return building_hub.estimate_address(
+            dong=dong,
+            gu=gu,
+            platArea=building_hub._num(body.platArea),
+            totArea=building_hub._num(body.totArea),
+            grndFlrCnt=building_hub._num(body.grndFlrCnt),
+            ugrndFlrCnt=building_hub._num(body.ugrndFlrCnt),
+            useAprDay=body.useAprDay or "",
+            strct=body.strct or "",
+            mainPurps=body.mainPurps or "",
+            title=body.title or "",
+        )
+    except building_hub.HubError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+
+
+@app.post("/api/board/restore-from-github")
+def restore_board_from_github(request: Request, force: bool = False):
+    _check_rate_limit(request)
+    with _state_lock:
+        result = _restore_board_data_from_github(force=force)
+    return result
 
 
 @app.get("/api/board/storage-status")

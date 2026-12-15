@@ -16,3 +16,5 @@ services:
         sync: false
       - key: STATE_PATH
         value: /tmp/ai_office_relay_state.json
+      - key: DATA_GO_KR_API_KEY
+        sync: false

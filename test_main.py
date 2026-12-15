@@ -186,3 +186,94 @@ def test_board_data_and_ledger_request():
     assert any(x["address"] == "종로구 관철동 12-7" for x in updated["ledgers"])
 
 
+
+
+def test_legal_dong_parsing_offline():
+    import building_hub as hub
+
+    assert hub.legal_dong_count() > 15000
+
+    r = hub.parse_address("서울특별시 종로구 연지동 62-2")
+    assert r["resolved"] is True
+    assert (r["sigunguCd"], r["bjdongCd"]) == ("11110", "16000")
+    assert (r["bun"], r["ji"]) == ("0062", "0002")
+
+    r = hub.parse_address("충북 청주시 청원구 오창읍 양청리 825")
+    assert r["resolved"] is True
+    assert r["bjdongCd"] == "25345"
+    assert "오창읍" in r["fullJibun"]
+
+    r = hub.parse_address("서울 종로구 창경궁로16길 14-6")
+    assert r["resolved"] is False
+    assert r["roadAddress"] is True
+    assert r["road"] == "창경궁로16길"
+
+
+def test_board_hub_status():
+    res = client.get("/api/board/hub-status")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["dongCount"] > 15000
+
+
+def test_lookup_ledger_requires_key(monkeypatch):
+    monkeypatch.delenv("DATA_GO_KR_API_KEY", raising=False)
+    res = client.post("/api/board/lookup-ledger", json={"address": "서울특별시 종로구 연지동 62-2"})
+    assert res.status_code == 503
+    assert "DATA_GO_KR_API_KEY" in res.json()["detail"]
+
+
+def test_lookup_ledger_ok(monkeypatch):
+    import building_hub as hub
+
+    payload = {"ok": True, "resolved": True, "found": True,
+               "address": {"fullJibun": "서울특별시 종로구 연지동 62-2"},
+               "title": {"totArea": 914.77}, "floors": [], "zones": [], "notice": hub.NOTICE}
+    monkeypatch.setattr(hub, "lookup_ledger", lambda address: payload)
+    res = client.post("/api/board/lookup-ledger", json={"address": "연지동 62-2"})
+    assert res.status_code == 200
+    assert res.json()["found"] is True
+
+
+def test_estimate_address_requires_dong():
+    res = client.post("/api/board/estimate-address", json={"platArea": "300"})
+    assert res.status_code == 422
+
+
+def test_estimate_address_ok(monkeypatch):
+    import building_hub as hub
+
+    captured = {}
+
+    def fake_estimate(dong, gu="", **want):
+        captured.update({"dong": dong, "gu": gu, "want": want})
+        return {"ok": True, "confirmed": True, "candidates": [], "best": {"address": "서울특별시 종로구 연지동 62-2"}}
+
+    monkeypatch.setattr(hub, "estimate_address", fake_estimate)
+    res = client.post("/api/board/estimate-address", json={
+        "dong": "연지동", "gu": "종로구", "platArea": "324.52",
+        "totArea": "914.77", "grndFlrCnt": "5층", "useAprDay": "1990.12.19",
+    })
+    assert res.status_code == 200
+    body = res.json()
+    assert body["confirmed"] is True
+    assert captured["dong"] == "연지동"
+    assert captured["want"]["platArea"] == 324.52
+    assert captured["want"]["grndFlrCnt"] == 5.0
+
+
+def test_board_restore_from_github(monkeypatch, tmp_path):
+    state = tmp_path / "board_state.json"
+    monkeypatch.setenv("BOARD_STATE_PATH", str(state))
+    state.write_text('{"items": [], "ledgers": []}', encoding="utf-8")
+    gh_payload = {"items": [{"id": "a"}, {"id": "b"}], "ledgers": [{"id": "l1"}]}
+    monkeypatch.setattr(relay, "_gh_get_bytes", lambda p: __import__("json").dumps(gh_payload).encode())
+    monkeypatch.setattr(relay, "_restore_attempt_at", 0.0)
+    res = client.post("/api/board/restore-from-github")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["restored"] is True
+    assert body["after"] == {"items": 2, "ledgers": 1}
+    saved = __import__("json").loads(state.read_text(encoding="utf-8"))
+    assert len(saved["items"]) == 2
