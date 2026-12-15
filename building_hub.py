@@ -416,20 +416,28 @@ def _num(value: Any) -> Optional[float]:
 
 def summarize_title(item: dict) -> str:
     parts = []
-    tot = _num(item.get("totArea"))
+    tot = _positive(item.get("totArea"))
     if tot:
         parts.append(f"연면적 {tot:,.2f}㎡")
     grnd = item.get("grndFlrCnt") or 0
     ugrnd = item.get("ugrndFlrCnt") or 0
     if grnd or ugrnd:
         parts.append(f"지상{grnd}층" + (f"/지하{ugrnd}층" if ugrnd else ""))
-    if item.get("strctCdNm"):
-        parts.append(str(item["strctCdNm"]).strip())
-    if item.get("mainPurpsCdNm"):
-        parts.append(str(item["mainPurpsCdNm"]).strip())
-    if item.get("useAprDay"):
+    for key in ("strctCdNm", "mainPurpsCdNm"):
+        value = str(item.get(key) or "").strip()
+        if value:
+            parts.append(value)
+    if _date_key(item.get("useAprDay")):
         parts.append(f"사용승인 {_fmt_date(item['useAprDay'])}")
     return " · ".join(parts)
+
+
+def _positive(value: Any) -> Optional[float]:
+    """0 은 원본 데이터에 값이 없는 경우가 많아 '없음'으로 본다."""
+    num = _num(value)
+    if num is None or num <= 0:
+        return None
+    return num
 
 
 def _pick_main(buildings: list[dict]) -> dict:
@@ -485,11 +493,11 @@ def lookup_ledger(address: str) -> dict:
         "bldNm": (main.get("bldNm") or "").strip() or (main.get("dongNm") or "").strip(),
         "platPlc": (main.get("platPlc") or "").strip(),
         "newPlatPlc": (main.get("newPlatPlc") or "").strip(),
-        "platArea": _num(main.get("platArea")),
-        "totArea": _num(main.get("totArea")),
-        "archArea": _num(main.get("archArea")),
-        "bcRat": _num(main.get("bcRat")),
-        "vlRat": _num(main.get("vlRat")),
+        "platArea": _positive(main.get("platArea")),
+        "totArea": _positive(main.get("totArea")),
+        "archArea": _positive(main.get("archArea")),
+        "bcRat": _positive(main.get("bcRat")),
+        "vlRat": _positive(main.get("vlRat")),
         "grndFlrCnt": main.get("grndFlrCnt"),
         "ugrndFlrCnt": main.get("ugrndFlrCnt"),
         "strctCdNm": (main.get("strctCdNm") or "").strip(),
@@ -500,7 +508,7 @@ def lookup_ledger(address: str) -> dict:
         "totPkngCnt": main.get("totPkngCnt"),
         "rideUseElvtCnt": main.get("rideUseElvtCnt"),
         "hhldCnt": main.get("hhldCnt"),
-        "heit": _num(main.get("heit")),
+        "heit": _positive(main.get("heit")),
         "regstrGbCdNm": (main.get("regstrGbCdNm") or "").strip(),
         "mgmBldrgstPk": main.get("mgmBldrgstPk"),
     }
