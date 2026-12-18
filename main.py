@@ -2,7 +2,9 @@ import base64
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
+import re
 import secrets
 import threading
 import time
@@ -13,8 +15,9 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from google.auth.transport import requests as google_requests
@@ -170,11 +173,148 @@ def _get_gemini_models() -> list[str]:
     return models
 
 
-def _call_gemini(prompt: str) -> str:
-    key = _get_gemini_key()
-    if not key:
-        return "[제미나이] GEMINI_API_KEY가 아직 설정되지 않았어요."
-    payload = {
+# --------------------------------------------------------------- attachments
+# Chat attachments (photo / video / any file). Files are stored on the relay's
+# local disk (ephemeral on Render, same lifetime as the chat history in /tmp)
+# and served back through GET /api/agent-chat/files/{file_id}.
+
+_ATTACHMENT_ID_RE = re.compile(r"^f_[0-9a-f]{32}$")
+_MAX_ATTACHMENTS_PER_MESSAGE = 10
+
+
+def _get_upload_dir() -> Path:
+    return Path(os.environ.get("UPLOAD_DIR", "/tmp/ai_office_uploads"))
+
+
+def _max_upload_bytes() -> int:
+    try:
+        mb = int(os.environ.get("MAX_UPLOAD_MB", "25"))
+    except ValueError:
+        mb = 25
+    return max(1, mb) * 1024 * 1024
+
+
+def _safe_filename(name: str) -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    base = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', "_", base).strip(" .")
+    if not base:
+        return "file"
+    stem, dot, ext = base.rpartition(".")
+    if dot and 0 < len(ext) <= 10:
+        return f"{stem[:100]}.{ext}"
+    return base[:110] or "file"
+
+
+def _guess_mime(name: str, declared: Optional[str]) -> str:
+    declared = (declared or "").split(";")[0].strip().lower()
+    if declared and declared != "application/octet-stream":
+        return declared
+    guessed, _ = mimetypes.guess_type(name or "")
+    return (guessed or declared or "application/octet-stream").lower()
+
+
+def _human_size(size) -> str:
+    try:
+        n = float(size)
+    except (TypeError, ValueError):
+        return "-"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}GB"
+
+
+def _attachment_blob_path(file_id: str) -> Path:
+    return _get_upload_dir() / f"{file_id}.bin"
+
+
+def _attachment_meta_path(file_id: str) -> Path:
+    return _get_upload_dir() / f"{file_id}.json"
+
+
+def _load_attachment_meta(file_id: str) -> Optional[dict]:
+    if not file_id or not _ATTACHMENT_ID_RE.match(str(file_id)):
+        return None
+    path = _attachment_meta_path(str(file_id))
+    if not path.exists():
+        return None
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _read_attachment_bytes(file_id: str) -> Optional[bytes]:
+    if not _load_attachment_meta(file_id):
+        return None
+    path = _attachment_blob_path(str(file_id))
+    if not path.exists():
+        return None
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _attachment_public(meta: dict) -> dict:
+    return {
+        "id": meta.get("id"),
+        "name": meta.get("name"),
+        "mime": meta.get("mime"),
+        "size": meta.get("size"),
+        "url": f"/api/agent-chat/files/{meta.get('id')}",
+    }
+
+
+def _resolve_attachments(refs) -> list[dict]:
+    """Turn client-sent attachment refs into stored metadata (falls back to the client's own values)."""
+    resolved: list[dict] = []
+    for ref in refs or []:
+        meta = _load_attachment_meta(getattr(ref, "id", "")) or {}
+        resolved.append({
+            "id": ref.id,
+            "name": meta.get("name") or ref.name or ref.id,
+            "mime": meta.get("mime") or ref.mime or "application/octet-stream",
+            "size": meta.get("size") if meta.get("size") is not None else ref.size,
+            "url": f"/api/agent-chat/files/{ref.id}",
+        })
+    return resolved
+
+
+def _attachments_summary(attachments: list[dict]) -> str:
+    items = [f"{a.get('name')} ({_human_size(a.get('size'))})" for a in attachments if a.get("name")]
+    return "📎 " + ", ".join(items) if items else ""
+
+
+def _build_gemini_payload(prompt: str, attachments: Optional[list[dict]] = None) -> dict:
+    """Build a generateContent payload that lets Gemini actually see attached images/PDFs."""
+    notes: list[str] = []
+    parts: list[dict] = []
+    inline_budget = 15 * 1024 * 1024
+    for att in attachments or []:
+        name = att.get("name") or att.get("id") or "첨부"
+        mime = (att.get("mime") or "").lower()
+        notes.append(f"- {name} ({att.get('mime') or '알 수 없는 형식'}, {_human_size(att.get('size'))})")
+        inline_ok = mime.startswith("image/") or mime == "application/pdf"
+        if not inline_ok:
+            continue
+        data = _read_attachment_bytes(str(att.get("id") or ""))
+        if not data or len(data) > inline_budget:
+            continue
+        inline_budget -= len(data)
+        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}})
+
+    text = prompt
+    if notes:
+        text = (
+            f"{prompt}\n\n[첨부 파일]\n" + "\n".join(notes)
+            + "\n사진·PDF는 함께 전달되었으니 내용을 직접 보고 답하세요. "
+            + "영상·문서 등 직접 볼 수 없는 형식은 파일 이름과 형식을 참고하세요."
+        )
+    parts.insert(0, {"text": text})
+    return {
         "systemInstruction": {
             "parts": [{
                 "text": (
@@ -184,8 +324,15 @@ def _call_gemini(prompt: str) -> str:
                 )
             }]
         },
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"parts": parts}],
     }
+
+
+def _call_gemini(prompt: str, attachments: Optional[list[dict]] = None) -> str:
+    key = _get_gemini_key()
+    if not key:
+        return "[제미나이] GEMINI_API_KEY가 아직 설정되지 않았어요."
+    payload = _build_gemini_payload(prompt, attachments)
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     last_err = ""
     for model in _get_gemini_models():
@@ -217,11 +364,19 @@ class GoogleAuthRequest(BaseModel):
     credential: str = Field(..., min_length=1)
 
 
+class AttachmentRef(BaseModel):
+    id: str = Field(..., min_length=1, max_length=80)
+    name: Optional[str] = Field(default=None, max_length=200)
+    mime: Optional[str] = Field(default=None, max_length=120)
+    size: Optional[int] = Field(default=None, ge=0)
+
+
 class SendRequest(BaseModel):
-    message: str = Field(..., min_length=1, max_length=4000)
+    message: str = Field(default="", max_length=4000)
     source: Literal["web", "agent-room", "pickle", "gemini"] = "web"
     meeting_turns: int = Field(default=1, ge=1, le=10)
     topic: Optional[str] = Field(default=None, max_length=500)
+    attachments: list[AttachmentRef] = Field(default_factory=list)
 
 
 class SignalRequest(BaseModel):
@@ -282,11 +437,26 @@ def auth_google(body: GoogleAuthRequest, request: Request):
 
 @app.post("/api/muse-chat/send")
 def muse_send(body: SendRequest, auth: dict = Depends(require_auth)):
+    message = (body.message or "").strip()
+    if len(body.attachments) > _MAX_ATTACHMENTS_PER_MESSAGE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"한 번에 최대 {_MAX_ATTACHMENTS_PER_MESSAGE}개까지만 첨부할 수 있어요.",
+        )
+    attachments = _resolve_attachments(body.attachments)
+    if not message and not attachments:
+        raise HTTPException(status_code=422, detail="메시지나 첨부 파일이 필요해요.")
+    attachment_note = "" if message else _attachments_summary(attachments)
     is_meeting = body.meeting_turns >= 2
-    topic = (body.topic or body.message).strip()
+    topic = (body.topic or message or attachment_note).strip()
     source = "agent-room" if is_meeting else body.source
     meeting_id = f"mtg_{uuid.uuid4().hex[:12]}" if is_meeting else None
-    msg_text = f"[자동 회의 1/{body.meeting_turns}] 주제: {topic}" if is_meeting else body.message.strip()
+    if is_meeting:
+        msg_text = f"[자동 회의 1/{body.meeting_turns}] 주제: {topic}"
+        if attachment_note:
+            msg_text += f"\n{attachment_note}"
+    else:
+        msg_text = message or attachment_note
 
     item = {
         "id": f"msg_{uuid.uuid4().hex[:12]}",
@@ -302,9 +472,10 @@ def muse_send(body: SendRequest, auth: dict = Depends(require_auth)):
         "turn_index": 1,
         "max_turns": body.meeting_turns,
         "turns_left": body.meeting_turns - 1,
+        "attachments": attachments,
     }
     if not is_meeting and source == "gemini":
-        reply_text = _call_gemini(msg_text)
+        reply_text = _call_gemini(msg_text, attachments)
         item["status"] = "done"
         item["reply"] = reply_text
         item["replied_at"] = _now_iso()
@@ -404,6 +575,7 @@ def _apply_reply_locked(items: list[dict], item_id: str, reply_text: str) -> tup
                 "turn_index": next_turn,
                 "max_turns": max_turns,
                 "turns_left": next_left,
+                "attachments": list(target.get("attachments") or []),
             }
             items.append(next_item)
 
@@ -419,7 +591,7 @@ def muse_reply(body: ReplyRequest, auth: dict = Depends(require_auth)):
 
     # If the next turn belongs to Gemini, call Gemini outside the lock and advance the meeting.
     if next_item and next_item.get("source") == "gemini":
-        gemini_reply = _call_gemini(next_item["message"])
+        gemini_reply = _call_gemini(next_item["message"], next_item.get("attachments"))
         with _state_lock:
             items = _load_items()
             _, after_gemini, _ = _apply_reply_locked(items, next_item["id"], gemini_reply)
@@ -1126,6 +1298,88 @@ def agent_chat_feed(auth: dict = Depends(require_auth)):
     with _state_lock:
         items = _load_items()
     return {"ok": True, "items": items}
+
+
+def _authorize_media(request: Request) -> None:
+    """Let <img>/<video> tags in the browser authenticate with ?token=<session token>."""
+    token = (request.query_params.get("token") or "").strip()
+    if token and _verify_session(token):
+        return
+    shared = _get_shared_key()
+    api_key = (request.headers.get("X-API-Key") or "").strip()
+    if api_key and shared and hmac.compare_digest(api_key, shared):
+        return
+    authorization = request.headers.get("Authorization") or ""
+    if authorization.startswith("Bearer ") and _verify_session(authorization[7:].strip()):
+        return
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+
+@app.post("/api/agent-chat/upload")
+async def agent_chat_upload(file: UploadFile = File(...), auth: dict = Depends(require_auth)):
+    """Accept one photo / video / file and return the attachment descriptor used by chat messages."""
+    limit = _max_upload_bytes()
+    name = _safe_filename(file.filename or "file")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            await file.close()
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"파일이 너무 커요. 한 파일당 최대 {limit // (1024 * 1024)}MB까지 올릴 수 있어요.",
+            )
+        chunks.append(chunk)
+    await file.close()
+    if total == 0:
+        raise HTTPException(status_code=422, detail="빈 파일은 올릴 수 없어요.")
+
+    data = b"".join(chunks)
+    mime = _guess_mime(name, file.content_type)
+    file_id = f"f_{uuid.uuid4().hex}"
+    upload_dir = _get_upload_dir()
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    _attachment_blob_path(file_id).write_bytes(data)
+    meta = {
+        "id": file_id,
+        "name": name,
+        "mime": mime,
+        "size": total,
+        "created_at": _now_iso(),
+        "blob": f"{file_id}.bin",
+    }
+    _attachment_meta_path(file_id).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return {"ok": True, "attachment": _attachment_public(meta)}
+
+
+@app.get("/api/agent-chat/files/{file_id}")
+def agent_chat_file(file_id: str, request: Request, download: bool = False):
+    _authorize_media(request)
+    meta = _load_attachment_meta(file_id)
+    data = _read_attachment_bytes(file_id) if meta else None
+    if not meta or data is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    mime = str(meta.get("mime") or "application/octet-stream")
+    name = str(meta.get("name") or file_id)
+    inline_ok = (
+        mime.startswith("image/")
+        or mime.startswith("video/")
+        or mime.startswith("audio/")
+        or mime == "application/pdf"
+    )
+    disposition = "attachment" if (download or not inline_ok) else "inline"
+    headers = {
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name)}",
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "none",
+    }
+    return Response(content=data, media_type=mime, headers=headers)
+
 
 
 

@@ -1,3 +1,4 @@
+import base64
 import os
 from unittest.mock import patch
 
@@ -14,6 +15,8 @@ def clean_env(tmp_path, monkeypatch):
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
     monkeypatch.setenv("ALLOWED_EMAILS", "rth1522@gmail.com")
     monkeypatch.setenv("STATE_PATH", str(state_file))
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.delenv("MAX_UPLOAD_MB", raising=False)
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "200")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     relay._rate_buckets.clear()
@@ -277,3 +280,152 @@ def test_board_restore_from_github(monkeypatch, tmp_path):
     assert body["after"] == {"items": 2, "ledgers": 1}
     saved = __import__("json").loads(state.read_text(encoding="utf-8"))
     assert len(saved["items"]) == 2
+
+
+def _upload(name="사진 테스트.png", data=b"\x89PNG\r\n\x1a\n" + b"0" * 64, mime="image/png"):
+    res = client.post("/api/agent-chat/upload", files={"file": (name, data, mime)}, headers=API_HEADERS)
+    assert res.status_code == 200, res.text
+    return res.json()["attachment"]
+
+
+def test_upload_and_serve_attachment():
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    att = _upload(data=png)
+    assert att["id"].startswith("f_")
+    assert att["name"] == "사진 테스트.png"
+    assert att["mime"] == "image/png"
+    assert att["size"] == len(png)
+    assert att["url"] == f"/api/agent-chat/files/{att['id']}"
+
+    # Serving requires auth...
+    assert client.get(att["url"]).status_code == 401
+    got = client.get(att["url"], headers=API_HEADERS)
+    assert got.status_code == 200
+    assert got.content == png
+    assert got.headers["content-type"].startswith("image/png")
+    assert got.headers["content-disposition"].startswith("inline")
+
+    # ...but <img>/<video> tags can pass the session token as ?token=
+    token, _ = relay._sign_session("rth1522@gmail.com")
+    assert client.get(f"{att['url']}?token={token}").content == png
+    assert client.get(f"{att['url']}?token=bad.token").status_code == 401
+
+    # Download mode and unknown ids
+    dl = client.get(f"{att['url']}?download=1", headers=API_HEADERS)
+    assert dl.headers["content-disposition"].startswith("attachment")
+    assert client.get("/api/agent-chat/files/f_" + "0" * 32, headers=API_HEADERS).status_code == 404
+
+
+def test_upload_requires_auth():
+    res = client.post("/api/agent-chat/upload", files={"file": ("a.txt", b"hi", "text/plain")})
+    assert res.status_code == 401
+
+
+def test_upload_rejects_oversize(monkeypatch):
+    monkeypatch.setenv("MAX_UPLOAD_MB", "1")
+    big = b"0" * (1024 * 1024 + 10)
+    res = client.post("/api/agent-chat/upload", files={"file": ("big.bin", big, "application/octet-stream")}, headers=API_HEADERS)
+    assert res.status_code == 413
+
+
+def test_upload_rejects_empty_and_sanitizes_name():
+    empty = client.post("/api/agent-chat/upload", files={"file": ("empty.txt", b"", "text/plain")}, headers=API_HEADERS)
+    assert empty.status_code == 422
+    att = _upload(name="../../etc/pa:ss wd.txt", data=b"hello", mime="text/plain")
+    assert "/" not in att["name"] and "\\" not in att["name"] and ":" not in att["name"]
+
+
+def test_send_message_with_attachments_only_and_with_text():
+    pdf = _upload(name="보고서.pdf", data=b"%PDF-1.4 test", mime="application/pdf")
+
+    # File only, no text
+    only = client.post(
+        "/api/muse-chat/send",
+        json={"message": "", "source": "agent-room", "meeting_turns": 1,
+              "attachments": [{"id": pdf["id"], "name": pdf["name"], "mime": pdf["mime"], "size": pdf["size"]}]},
+        headers=API_HEADERS,
+    )
+    assert only.status_code == 200, only.text
+    item = only.json()["item"]
+    assert item["attachments"][0]["id"] == pdf["id"]
+    assert "보고서.pdf" in item["message"]
+
+    # Text + file
+    both = client.post(
+        "/api/muse-chat/send",
+        json={"message": "이 서류 봐줘", "meeting_turns": 1, "attachments": [{"id": pdf["id"]}]},
+        headers=API_HEADERS,
+    )
+    assert both.status_code == 200
+    item2 = both.json()["item"]
+    assert item2["message"] == "이 서류 봐줘"
+    assert item2["attachments"][0]["name"] == "보고서.pdf"
+    assert item2["attachments"][0]["size"] == len(b"%PDF-1.4 test")
+    assert item2["attachments"][0]["url"] == f"/api/agent-chat/files/{pdf['id']}"
+
+    feed = client.get("/api/agent-chat/feed", headers=API_HEADERS).json()["items"]
+    assert [it["id"] for it in feed] == [item["id"], item2["id"]]
+
+
+def test_send_requires_text_or_attachment():
+    assert client.post("/api/muse-chat/send", json={"message": "   "}, headers=API_HEADERS).status_code == 422
+    assert client.post("/api/muse-chat/send", json={"message": ""}, headers=API_HEADERS).status_code == 422
+
+
+def test_gemini_payload_includes_image_inline_data():
+    png = b"\x89PNG\r\n\x1a\n" + b"1" * 64
+    att = _upload(name="shot.png", data=png)
+    atts = [{"id": att["id"], "name": att["name"], "mime": att["mime"], "size": att["size"], "url": att["url"]}]
+
+    payload = relay._build_gemini_payload("뭐가 보여?", atts)
+    parts = payload["contents"][0]["parts"]
+    inline = next(p for p in parts if "inline_data" in p)["inline_data"]
+    assert inline["mime_type"] == "image/png"
+    assert base64.b64decode(inline["data"]) == png
+    assert "shot.png" in parts[0]["text"]
+
+    # Non-viewable types are described by name only
+    txt = _upload(name="memo.txt", data=b"hello", mime="text/plain")
+    payload2 = relay._build_gemini_payload("첨부 봐", [{"id": txt["id"], "name": txt["name"], "mime": txt["mime"], "size": 5}])
+    assert all("inline_data" not in p for p in payload2["contents"][0]["parts"])
+    assert "memo.txt" in payload2["contents"][0]["parts"][0]["text"]
+
+
+def test_gemini_direct_send_passes_attachments():
+    att = _upload(name="방 사진.png", data=b"\x89PNG\r\n\x1a\n" + b"2" * 32)
+    captured = {}
+
+    def fake_call(prompt, attachments=None):
+        captured["prompt"] = prompt
+        captured["attachments"] = attachments
+        return "사진 확인 완료"
+
+    with patch("main._call_gemini", side_effect=fake_call):
+        res = client.post(
+            "/api/muse-chat/send",
+            json={"message": "사진 설명해줘", "source": "gemini", "meeting_turns": 1, "attachments": [{"id": att["id"]}]},
+            headers=API_HEADERS,
+        )
+    assert res.status_code == 200
+    assert res.json()["item"]["reply"] == "사진 확인 완료"
+    assert captured["attachments"][0]["id"] == att["id"]
+    assert captured["attachments"][0]["name"] == "방 사진.png"
+
+
+def test_attachments_follow_meeting_turns_to_gemini(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    att = _upload(name="회의 자료.png", data=b"\x89PNG\r\n\x1a\n" + b"3" * 32)
+    r1 = client.post("/api/muse-chat/send", json={"message": "이 사진으로 회의", "meeting_turns": 3, "attachments": [{"id": att["id"]}]}, headers=API_HEADERS)
+    m1 = r1.json()["item"]
+    r2 = client.post("/api/muse-chat/reply", json={"id": m1["id"], "reply": "뮤즈 1턴"}, headers=API_HEADERS)
+    m2 = r2.json()["next_item"]
+    assert m2["attachments"][0]["id"] == att["id"]
+
+    captured = {}
+    def fake_call(prompt, attachments=None):
+        captured["attachments"] = attachments
+        return "제미나이 3턴"
+    with patch("main._call_gemini", side_effect=fake_call):
+        r3 = client.post("/api/muse-chat/reply", json={"id": m2["id"], "reply": "피클 2턴"}, headers=API_HEADERS)
+    assert r3.status_code == 200
+    assert captured["attachments"][0]["id"] == att["id"]
