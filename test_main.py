@@ -444,38 +444,126 @@ def test_gemini_payload_uses_configured_system_instruction():
     assert payload2["systemInstruction"]["parts"][0]["text"] == relay.GEMINI_SYSTEM_INSTRUCTION
 
 
-def test_call_gemini_sends_system_instruction_and_falls_back(monkeypatch):
+class _FakeResp:
+    def __init__(self, body):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _http_error(req, code):
     import io
-    import json as _json
     import urllib.error
+    return urllib.error.HTTPError(req.full_url, code, "error", {}, io.BytesIO(b'{"error":"overloaded"}'))
+
+
+def _text_body(text):
+    import json as _json
+    return _FakeResp(_json.dumps({"candidates": [{"content": {"parts": [{"text": text}]}}]}).encode("utf-8"))
+
+
+def test_call_gemini_sends_system_instruction_and_falls_back(monkeypatch):
+    import json as _json
 
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setattr(relay.time, "sleep", lambda _s: None)
     sent = []
-
-    class FakeResp:
-        def __init__(self, body):
-            self._body = body
-        def read(self):
-            return self._body
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            return False
 
     def fake_urlopen(req, timeout=None):
         sent.append((req.full_url, _json.loads(req.data.decode("utf-8")), timeout))
-        if len(sent) == 1:
-            raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO(b'{"error":"overloaded"}'))
-        body = {"candidates": [{"content": {"parts": [{"text": "폴백 응답"}]}}]}
-        return FakeResp(_json.dumps(body).encode("utf-8"))
+        # primary fails twice (initial + retry), then fallback answers
+        if len(sent) <= 2:
+            raise _http_error(req, 503)
+        return _text_body("폴백 응답")
 
     monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
     out = relay._call_gemini("테스트 지시")
     assert out == "폴백 응답"
-    assert len(sent) == 2
+    assert len(sent) == 3
     assert sent[0][0].endswith("/gemini-3.7-flash:generateContent")
-    assert sent[1][0].endswith("/gemini-flash-lite-latest:generateContent")
+    assert sent[1][0].endswith("/gemini-3.7-flash:generateContent")
+    assert sent[2][0].endswith("/gemini-flash-lite-latest:generateContent")
     for _, payload, timeout in sent:
         assert timeout == 25
         assert payload["systemInstruction"]["parts"][0]["text"] == relay.GEMINI_SYSTEM_INSTRUCTION
         assert payload["contents"][0]["parts"][-1]["text"] == "테스트 지시"
+
+
+def test_gemini_payload_sets_max_output_tokens():
+    payload = relay._build_gemini_payload("안녕")
+    assert payload["generationConfig"]["maxOutputTokens"] >= 4096
+    assert payload["generationConfig"]["maxOutputTokens"] == relay.GEMINI_MAX_OUTPUT_TOKENS
+
+
+def test_call_gemini_joins_text_parts_and_skips_thought(monkeypatch):
+    import json as _json
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setattr(relay.time, "sleep", lambda _s: None)
+    sent = []
+
+    def fake_urlopen(req, timeout=None):
+        sent.append(req.full_url)
+        body = {
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "내부 사고 과정"},
+                        {"text": "첫째 문장. "},
+                        {"text": "둘째 문장."},
+                    ]
+                }
+            }]
+        }
+        return _FakeResp(_json.dumps(body).encode("utf-8"))
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+    out = relay._call_gemini("테스트 지시")
+    assert out == "첫째 문장. 둘째 문장."
+    assert "내부 사고 과정" not in out
+    assert len(sent) == 1
+
+
+def test_call_gemini_retries_primary_on_503_then_succeeds(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    sleeps = []
+    monkeypatch.setattr(relay.time, "sleep", lambda s: sleeps.append(s))
+    sent = []
+
+    def fake_urlopen(req, timeout=None):
+        sent.append(req.full_url)
+        if len(sent) == 1:
+            raise _http_error(req, 503)
+        return _text_body("재시도 후 정상 응답입니다.")
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+    out = relay._call_gemini("테스트 지시")
+    assert out == "재시도 후 정상 응답입니다."
+    assert len(sent) == 2
+    assert all(u.endswith("/gemini-3.7-flash:generateContent") for u in sent)
+    assert len(sleeps) == 1 and 0 < sleeps[0] <= 2.0
+
+
+def test_call_gemini_retries_primary_on_429_then_succeeds(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setattr(relay.time, "sleep", lambda _s: None)
+    sent = []
+
+    def fake_urlopen(req, timeout=None):
+        sent.append(req.full_url)
+        if len(sent) == 1:
+            raise _http_error(req, 429)
+        return _text_body("429 재시도 성공")
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+    out = relay._call_gemini("테스트 지시")
+    assert out == "429 재시도 성공"
+    assert len(sent) == 2
+    assert all(u.endswith("/gemini-3.7-flash:generateContent") for u in sent)

@@ -306,6 +306,11 @@ def _attachments_summary(attachments: list[dict]) -> str:
     return "📎 " + ", ".join(items) if items else ""
 
 
+GEMINI_MAX_OUTPUT_TOKENS = 4096
+_GEMINI_RETRYABLE_STATUS = (429, 500, 502, 503, 504)
+_GEMINI_RETRY_BACKOFF_SECONDS = 1.5
+
+
 def _build_gemini_payload(prompt: str, attachments: Optional[list[dict]] = None) -> dict:
     """Build a generateContent payload that lets Gemini actually see attached images/PDFs."""
     notes: list[str] = []
@@ -337,7 +342,21 @@ def _build_gemini_payload(prompt: str, attachments: Optional[list[dict]] = None)
             "parts": [{"text": GEMINI_SYSTEM_INSTRUCTION}]
         },
         "contents": [{"parts": parts}],
+        "generationConfig": {"maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS},
     }
+
+
+def _extract_gemini_text(data: dict) -> str:
+    """Join every non-thought text part, in order, so nothing gets cut off mid-answer."""
+    candidates = data.get("candidates") or []
+    first = candidates[0] if candidates else {}
+    parts = (first.get("content") or {}).get("parts") or []
+    texts = [
+        part.get("text")
+        for part in parts
+        if isinstance(part, dict) and not part.get("thought") and part.get("text")
+    ]
+    return "".join(texts).strip() or "(빈 응답)"
 
 
 def _call_gemini(prompt: str, attachments: Optional[list[dict]] = None) -> str:
@@ -346,29 +365,36 @@ def _call_gemini(prompt: str, attachments: Optional[list[dict]] = None) -> str:
         return "[제미나이] GEMINI_API_KEY가 아직 설정되지 않았어요."
     payload = _build_gemini_payload(prompt, attachments)
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    models = _get_gemini_models()
+    primary = models[0] if models else ""
     last_err = ""
-    for model in _get_gemini_models():
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        req = urllib.request.Request(
-            url,
-            data=encoded,
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return text.strip() or "(빈 응답)"
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")[:180]
-            last_err = f"[제미나이 응답 오류 {exc.code}] {detail}"
-            if exc.code in (429, 500, 502, 503, 504):
+    for index, model in enumerate(models):
+        # Primary model gets one extra try on 429/5xx/timeout after a short backoff;
+        # fallback models get a single attempt each (with the same short backoff).
+        attempts = 2 if model == primary else 1
+        for attempt in range(attempts):
+            if index > 0 or attempt > 0:
+                time.sleep(_GEMINI_RETRY_BACKOFF_SECONDS)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            req = urllib.request.Request(
+                url,
+                data=encoded,
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                return _extract_gemini_text(data)
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="ignore")[:180]
+                last_err = f"[제미나이 응답 오류 {exc.code}] {detail}"
+                if exc.code in _GEMINI_RETRYABLE_STATUS:
+                    continue
+                return last_err
+            except Exception as exc:
+                last_err = f"[제미나이 연결 오류] {exc}"
                 continue
-            return last_err
-        except Exception as exc:
-            last_err = f"[제미나이 연결 오류] {exc}"
-            continue
     return last_err
 
 
