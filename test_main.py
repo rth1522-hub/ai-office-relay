@@ -429,3 +429,53 @@ def test_attachments_follow_meeting_turns_to_gemini(monkeypatch):
         r3 = client.post("/api/muse-chat/reply", json={"id": m2["id"], "reply": "피클 2턴"}, headers=API_HEADERS)
     assert r3.status_code == 200
     assert captured["attachments"][0]["id"] == att["id"]
+
+
+def test_gemini_payload_uses_configured_system_instruction():
+    payload = relay._build_gemini_payload("안녕")
+    text = payload["systemInstruction"]["parts"][0]["text"]
+    assert text == relay.GEMINI_SYSTEM_INSTRUCTION
+    assert text.startswith("너는 유태현(1987년생, 공인중개사)의 'AI 비서실'에 합류한 Gemini야.")
+    assert "결론 먼저(Result-first)" in text
+    assert "날카롭게 교차 검증" in text
+    # 첨부가 있어도 시스템 프롬프트는 그대로 유지된다
+    txt = _upload(name="note.txt", data=b"hello", mime="text/plain")
+    payload2 = relay._build_gemini_payload("첨부 봐", [{"id": txt["id"], "name": txt["name"], "mime": txt["mime"], "size": 5}])
+    assert payload2["systemInstruction"]["parts"][0]["text"] == relay.GEMINI_SYSTEM_INSTRUCTION
+
+
+def test_call_gemini_sends_system_instruction_and_falls_back(monkeypatch):
+    import io
+    import json as _json
+    import urllib.error
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    sent = []
+
+    class FakeResp:
+        def __init__(self, body):
+            self._body = body
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        sent.append((req.full_url, _json.loads(req.data.decode("utf-8")), timeout))
+        if len(sent) == 1:
+            raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO(b'{"error":"overloaded"}'))
+        body = {"candidates": [{"content": {"parts": [{"text": "폴백 응답"}]}}]}
+        return FakeResp(_json.dumps(body).encode("utf-8"))
+
+    monkeypatch.setattr(relay.urllib.request, "urlopen", fake_urlopen)
+    out = relay._call_gemini("테스트 지시")
+    assert out == "폴백 응답"
+    assert len(sent) == 2
+    assert sent[0][0].endswith("/gemini-3.7-flash:generateContent")
+    assert sent[1][0].endswith("/gemini-flash-lite-latest:generateContent")
+    for _, payload, timeout in sent:
+        assert timeout == 25
+        assert payload["systemInstruction"]["parts"][0]["text"] == relay.GEMINI_SYSTEM_INSTRUCTION
+        assert payload["contents"][0]["parts"][-1]["text"] == "테스트 지시"
